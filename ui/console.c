@@ -288,14 +288,11 @@ static void displaychangelistener_display_console(DisplayChangeListener *dcl,
                dcl->ops->dpy_gl_scanout_texture) {
         dcl->ops->dpy_gl_scanout_texture(dcl,
                                          con->scanout.texture.backing_id,
-                                         con->scanout.texture.backing_y_0_top,
-                                         con->scanout.texture.backing_width,
-                                         con->scanout.texture.backing_height,
+                                         con->scanout.texture.backing_borrow,
                                          con->scanout.texture.x,
                                          con->scanout.texture.y,
                                          con->scanout.texture.width,
-                                         con->scanout.texture.height,
-                                         con->scanout.texture.d3d_tex2d);
+                                         con->scanout.texture.height);
     }
 }
 
@@ -1018,31 +1015,53 @@ void dpy_gl_scanout_disable(QemuConsole *con)
 
 void dpy_gl_scanout_texture(QemuConsole *con,
                             uint32_t backing_id,
-                            bool backing_y_0_top,
-                            uint32_t backing_width,
-                            uint32_t backing_height,
+                            DisplayGLTextureBorrower backing_borrow,
                             uint32_t x, uint32_t y,
-                            uint32_t width, uint32_t height,
-                            void *d3d_tex2d)
+                            uint32_t width, uint32_t height)
 {
     DisplayState *s = con->ds;
     DisplayChangeListener *dcl;
 
     con->scanout.kind = SCANOUT_TEXTURE;
     con->scanout.texture = (ScanoutTexture) {
-        backing_id, backing_y_0_top, backing_width, backing_height,
-        x, y, width, height, d3d_tex2d,
+        backing_id, backing_borrow,
+        x, y, width, height
     };
+    if (getenv("NANOS_SC_DBG")) {
+        int nlisteners = 0, nmatch = 0, nop = 0;
+        QLIST_FOREACH(dcl, &s->listeners, next) {
+            nlisteners++;
+            if (con == dcl->con) nmatch++;
+            if (con == dcl->con && dcl->ops->dpy_gl_scanout_texture) nop++;
+        }
+        fprintf(stderr, "[SCDBG-Q] dpy_gl_scanout_texture con=%p id=%u %ux%u listeners=%d con_match=%d with_gl_op=%d\n",
+                (void*)con, backing_id, width, height, nlisteners, nmatch, nop);
+        fprintf(stderr, "[SCDBG-Q]   scanout con idx=%d graphic=%d\n",
+                qemu_console_get_index(con), qemu_console_is_graphic(con));
+        QLIST_FOREACH(dcl, &s->listeners, next) {
+            fprintf(stderr, "[SCDBG-Q]   listener dcl=%p dcl->con=%p idx=%d gl_op=%d name=%s\n",
+                    (void*)dcl, (void*)dcl->con,
+                    dcl->con ? qemu_console_get_index(dcl->con) : -1,
+                    dcl->ops->dpy_gl_scanout_texture ? 1 : 0,
+                    dcl->ops->dpy_name ? dcl->ops->dpy_name : "?");
+        }
+        fflush(stderr);
+    }
     QLIST_FOREACH(dcl, &s->listeners, next) {
-        if (con != dcl->con) {
+        /* NANOS TEST HACK: also dispatch to a GL-capable listener on console mismatch, to prove
+         * that reaching cocoa (bound to a different graphic console than the GPU scanout) is what
+         * unblocks the display. */
+        int nanos_relax = getenv("NANOS_RELAX_CON") &&
+                          con != dcl->con &&
+                          dcl->ops->dpy_gl_scanout_texture &&
+                          qemu_console_is_graphic(con) &&
+                          dcl->con && qemu_console_is_graphic(dcl->con);
+        if (con != dcl->con && !nanos_relax) {
             continue;
         }
         if (dcl->ops->dpy_gl_scanout_texture) {
-            dcl->ops->dpy_gl_scanout_texture(dcl, backing_id,
-                                             backing_y_0_top,
-                                             backing_width, backing_height,
-                                             x, y, width, height,
-                                             d3d_tex2d);
+            dcl->ops->dpy_gl_scanout_texture(dcl, backing_id, backing_borrow,
+                                             x, y, width, height);
         }
     }
 }
@@ -1487,12 +1506,7 @@ void qemu_console_resize(QemuConsole *s, int width, int height)
 
 DisplaySurface *qemu_console_surface(QemuConsole *console)
 {
-    switch (console->scanout.kind) {
-    case SCANOUT_SURFACE:
-        return console->surface;
-    default:
-        return NULL;
-    }
+    return console->surface;
 }
 
 PixelFormat qemu_default_pixelformat(int bpp)
